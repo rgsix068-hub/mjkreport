@@ -610,6 +610,323 @@ def _try_libreoffice_pdf(data, photos):
 
 
 
+def _try_weasyprint_pdf(data, photos):
+    """Convert report data to HTML then to PDF using WeasyPrint.
+    Tidak membutuhkan LibreOffice — cukup Pango/Cairo via pip.
+    """
+    try:
+        from weasyprint import HTML as WeasyHTML
+    except ImportError:
+        return None
+    try:
+        import base64
+
+        def _esc(s):
+            """Escape HTML special characters."""
+            return str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+
+        team_list = [t.strip() for t in re.split(r"[,;\n]", data.get("team_support", "")) if t.strip()]
+        if team_list:
+            mid = (len(team_list) + 1) // 2
+            team_cells_left = "<br>".join(
+                f"{i+1}. {_esc(name)}" for i, name in enumerate(team_list[:mid])
+            )
+            team_cells_right = "<br>".join(
+                f"{mid+i+1}. {_esc(name)}" for i, name in enumerate(team_list[mid:])
+            )
+        else:
+            team_cells_left = "-"
+            team_cells_right = ""
+
+        pic_project = _esc(data.get('pic_project') or '-')
+        lokasi = _esc(data.get('lokasi') or '-')
+        tanggal_str = format_tanggal(data.get('tanggal') or '')
+
+        # Build activity rows
+        act_rows = ""
+        for i, a in enumerate(data.get("activities", [])):
+            act_rows += f"""
+            <tr>
+                <td class="center">{i+1}</td>
+                <td>{_esc(a.get('waktu',''))}</td>
+                <td>{_esc(a.get('uraian',''))}</td>
+                <td>{_esc(a.get('keterangan',''))}</td>
+                <td class="center">{_esc(a.get('status',''))}</td>
+            </tr>"""
+        if not act_rows:
+            act_rows = '<tr><td colspan="5" style="text-align:center;color:#999;">Tidak ada kegiatan</td></tr>'
+
+        # Build incident rows
+        inc_rows = ""
+        for i, inc in enumerate(data.get("incidents", [])):
+            inc_rows += f"""
+            <tr>
+                <td class="center">{i+1}</td>
+                <td>{_esc(inc.get('masalah',''))}</td>
+                <td>{_esc(inc.get('tindakan',''))}</td>
+                <td>{_esc(inc.get('hasil',''))}</td>
+            </tr>"""
+        if not inc_rows:
+            inc_rows = '<tr><td colspan="4" style="text-align:center;color:#999;">Tidak ada kendala</td></tr>'
+
+        # Build followup rows
+        fu_rows = ""
+        for i, fu in enumerate(data.get("followups", [])):
+            fu_rows += f"""
+            <tr>
+                <td class="center">{i+1}</td>
+                <td>{_esc(fu.get('deskripsi',''))}</td>
+                <td>{_esc(fu.get('alasan',''))}</td>
+                <td>{_esc(fu.get('target',''))}</td>
+            </tr>"""
+        if not fu_rows:
+            fu_rows = '<tr><td colspan="4" style="text-align:center;color:#999;">Tidak ada follow up</td></tr>'
+
+        # Build material rows
+        mat_rows = ""
+        for i, m in enumerate(data.get("materials", [])):
+            mat_rows += f"""
+            <tr>
+                <td class="center">{i+1}</td>
+                <td>{_esc(m.get('nama',''))}</td>
+                <td class="center">{_esc(m.get('qty',''))}</td>
+                <td class="center">{_esc(m.get('kondisi',''))}</td>
+                <td>{_esc(m.get('keterangan',''))}</td>
+            </tr>"""
+        if not mat_rows:
+            mat_rows = '<tr><td colspan="5" style="text-align:center;color:#999;">Tidak ada material</td></tr>'
+
+        # Build photo section (table-based grid, no flexbox)
+        photo_html = ""
+        if photos:
+            photo_html = '<div style="page-break-before:always;"></div>'
+            photo_html += '<h2 class="section-title">7. LAMPIRAN FOTO KEGIATAN</h2>'
+            photo_html += '<table style="border-collapse:collapse;"><tbody>'
+            for idx, p in enumerate(photos):
+                img_b64 = base64.b64encode(p["bytes"]).decode("utf-8")
+                caption = _esc((p.get("caption", "") or "Foto Kegiatan")[:60])
+                col = idx % 2
+                if col == 0:
+                    photo_html += '<tr>'
+                photo_html += f"""
+                <td style="width:48%;text-align:center;padding:6px;vertical-align:top;">
+                    <img src="data:image/jpeg;base64,{img_b64}" style="width:100%;max-height:180px;object-fit:contain;border:1px solid #ccc;" />
+                    <p style="font-size:8pt;color:#666;margin-top:3px;">Foto {idx+1}: {caption}</p>
+                </td>"""
+                if col == 1 or idx == len(photos) - 1:
+                    # Close row; pad empty cell if odd last photo
+                    if col == 0 and idx == len(photos) - 1:
+                        photo_html += '<td style="width:48%;"></td>'
+                    photo_html += '</tr>'
+            photo_html += '</tbody></table>'
+
+        catatan_escaped = _esc(data.get('catatan') or '-').replace('\n', '<br>')
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+    @page {{
+        size: A4;
+        margin: 15mm 18mm 15mm 18mm;
+    }}
+    * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+    body {{
+        font-family: 'Liberation Sans', 'DejaVu Sans', Arial, Helvetica, sans-serif;
+        font-size: 9.5pt;
+        color: #1a1a1a;
+        line-height: 1.4;
+    }}
+    .page-break {{ page-break-before: always; }}
+
+    /* ── HEADER ── */
+    .header {{
+        text-align: center;
+        border-bottom: 3px solid #141942;
+        padding-bottom: 8px;
+        margin-bottom: 6px;
+    }}
+    .header-top {{
+        width: 100%;
+        font-size: 8pt;
+        color: #555;
+        margin-bottom: 6px;
+        border-collapse: collapse;
+    }}
+    .header-logo {{
+        font-size: 13pt;
+        font-weight: 800;
+        color: #141942;
+        letter-spacing: 1px;
+    }}
+    .header-logo span {{ color: #f5a623; }}
+    .header-sub {{
+        font-size: 9pt;
+        color: #666;
+        margin-top: 2px;
+    }}
+    .header-title {{
+        font-size: 16pt;
+        font-weight: 800;
+        color: #141942;
+        margin: 4px 0 2px;
+    }}
+    .header-subtitle {{
+        font-size: 9pt;
+        color: #555;
+    }}
+
+    /* ── SECTION TITLES ── */
+    .section-title {{
+        font-size: 11pt;
+        font-weight: 700;
+        color: #141942;
+        margin: 12px 0 6px;
+        padding-bottom: 3px;
+        border-bottom: 2px solid #141942;
+    }}
+
+    /* ── TABLES ── */
+    table {{
+        width: 100%;
+        border-collapse: collapse;
+        margin-bottom: 8px;
+        font-size: 9pt;
+    }}
+    th, td {{
+        border: 1px solid #888;
+        padding: 4px 6px;
+        vertical-align: top;
+    }}
+    th {{
+        background: #141942;
+        color: #fff;
+        font-weight: 700;
+        font-size: 8.5pt;
+        text-align: center;
+    }}
+    .center {{ text-align: center; }}
+    td {{ font-size: 9pt; }}
+    .info-table td {{ padding: 5px 8px; }}
+    .info-table td:first-child {{ font-weight: 700; white-space: nowrap; width: 110px; }}
+
+    /* ── PHOTOS (table-based, WeasyPrint compatible) ── */
+    .photo-table {{ width: 100%; border-collapse: collapse; margin-top: 8px; }}
+    .photo-table td {{ width: 48%; text-align: center; padding: 6px; vertical-align: top; }}
+    .photo-table img {{ width: 100%; max-height: 180px; object-fit: contain; border: 1px solid #ccc; }}
+    .photo-table p {{ font-size: 8pt; color: #666; margin-top: 3px; }}
+</style>
+</head>
+<body>
+
+<!-- ═══ HEADER ═══ -->
+<div class="header">
+    <table class="header-top">
+        <tr>
+            <td style="text-align:left;">System Integrator<br>Experienced. Certified Engineers. Trusted and Reliable Partner.</td>
+            <td style="text-align:right;">Blok R 6-7, Blimbing, Malang - 65125<br>(0341) 435 97 23</td>
+        </tr>
+    </table>
+    <div class="header-logo">PT <span>NALE</span> SYSTEM INTEGRATOR</div>
+    <div class="header-title">DAILY REPORT</div>
+    <div class="header-subtitle">Managed Service Dinas Kominfo Kab. Mojokerto</div>
+</div>
+
+<!-- ═══ 1. INFORMASI UMUM ═══ -->
+<h2 class="section-title">1. Informasi Umum</h2>
+<table class="info-table">
+    <tr>
+        <td>PIC Project</td>
+        <td>{pic_project}</td>
+        <td style="width:90px;">Tanggal</td>
+        <td>{tanggal_str}</td>
+    </tr>
+    <tr>
+        <td>Team Support</td>
+        <td colspan="2" style="vertical-align:top;">{team_cells_left}<br>{team_cells_right}</td>
+        <td>Lokasi / Sit<br><strong>{lokasi}</strong></td>
+    </tr>
+</table>
+
+<!-- ═══ 2. KEGIATAN HARIAN ═══ -->
+<h2 class="section-title">2. Kegiatan Harian</h2>
+<table>
+    <tr>
+        <th style="width:35px;">No</th>
+        <th style="width:90px;">Waktu</th>
+        <th>Uraian Kegiatan</th>
+        <th style="width:120px;">Keterangan</th>
+        <th style="width:65px;">Status</th>
+    </tr>
+    {act_rows}
+</table>
+
+<!-- ═══ 3. KENDALA / INSIDEN ═══ -->
+<h2 class="section-title">3. Kendala / Insiden</h2>
+<table>
+    <tr>
+        <th style="width:35px;">No</th>
+        <th>Masalah / Problem</th>
+        <th>Tindakan</th>
+        <th>Hasil</th>
+    </tr>
+    {inc_rows}
+</table>
+
+<!-- ═══ 4. FOLLOW UP ═══ -->
+<h2 class="section-title">4. Pekerjaan Belum Selesai / Follow Up</h2>
+<table>
+    <tr>
+        <th style="width:35px;">No</th>
+        <th>Deskripsi</th>
+        <th>Alasan / Kendala</th>
+        <th>Target</th>
+    </tr>
+    {fu_rows}
+</table>
+
+<!-- ═══ 5. CATATAN TAMBAHAN ═══ -->
+<h2 class="section-title">5. Catatan Tambahan</h2>
+<table>
+    <tr>
+        <td style="min-height:40px;">{catatan_escaped}</td>
+    </tr>
+</table>
+
+<!-- ═══ 6. MATERIAL ═══ -->
+<h2 class="section-title">6. Material yang Digunakan</h2>
+<table>
+    <tr>
+        <th style="width:35px;">No</th>
+        <th>Nama Material</th>
+        <th style="width:50px;">Qty</th>
+        <th style="width:60px;">Kondisi</th>
+        <th>Keterangan</th>
+    </tr>
+    {mat_rows}
+</table>
+
+<!-- ═══ 7. FOTO ═══ -->
+{photo_html}
+
+</body>
+</html>
+"""
+
+        # Convert HTML to PDF via WeasyPrint
+        pdf_buffer = io.BytesIO()
+        WeasyHTML(string=html_content, base_url=str(APP_DIR)).write_pdf(target=pdf_buffer)
+        pdf_buffer.seek(0)
+        if pdf_buffer.getbuffer().nbytes > 0:
+            return pdf_buffer
+        return None
+    except Exception as e:
+        print(f"WeasyPrint error: {e}")
+        return None
+
+
 def _try_pymupdf_template_pdf(data, photos):
     try:
         if not TEMPLATE_PDF_PATH.exists():
@@ -806,26 +1123,32 @@ def build_report_pdf(data, photos):
     3. PyMuPDF template-based (visual approximation dari PDF template)
     4. fpdf2 (cross-platform, layout generik)
     """
-    # Langkah 1: LibreOffice paling akurat karena mengkonversi DOCX → PDF
-    #    menjaga format template (tabel, font, layout) secara sempurna.
+    # Langkah 1: WeasyPrint (HTML → PDF, tidak butuh LibreOffice)
+    #    Menghasilkan PDF dari HTML template yang matching dengan DOCX layout.
+    weasy_result = _try_weasyprint_pdf(data, photos)
+    if weasy_result is not None:
+        st.session_state["_pdf_method"] = "WeasyPrint ✅"
+        return weasy_result
+
+    # Langkah 2: Coba LibreOffice (DOCX → PDF, hasil identik template)
     libre_result = _try_libreoffice_pdf(data, photos)
     if libre_result is not None:
         st.session_state["_pdf_method"] = "LibreOffice ✅"
         return libre_result
 
-    # Langkah 2: Coba win32com (Windows - hasil sempurna)
+    # Langkah 3: Coba win32com (Windows - hasil sempurna)
     win32_result = _try_win32com_pdf(data, photos)
     if win32_result is not None:
         st.session_state["_pdf_method"] = "win32com ✅"
         return win32_result
 
-    # Langkah 3: Coba PyMuPDF dari template PDF (visual approximation)
+    # Langkah 4: Coba PyMuPDF dari template PDF (visual approximation)
     pymupdf_result = _try_pymupdf_template_pdf(data, photos)
     if pymupdf_result is not None:
         st.session_state["_pdf_method"] = "PyMuPDF ⚠️ (fallback)"
         return pymupdf_result
 
-    # Langkah 4: Fallback ke fpdf2 (cross-platform)
+    # Langkah 5: Fallback ke fpdf2 (cross-platform)
     st.session_state["_pdf_method"] = "fpdf2 ⚠️ (fallback)"
     class _ReportPDF(FPDF):
         def footer(self):

@@ -7,9 +7,9 @@ FROM python:3.11-slim-bookworm
 
 # ── System dependencies ─────────────────────────────────────
 # - fonts-liberation2 + fonts-dejavu: metric-compatible with Arial/Times New Roman
-# - libreoffice-writer: convert DOCX -> PDF with high fidelity
-# - xvfb: virtual display server (dibutuhkan LibreOffice untuk render tabel/layout)
-# - libgl1/libglib: runtime shared libraries agar LibreOffice tidak crash silent
+# - libreoffice-writer: convert DOCX -> PDF (fallback)
+# - xvfb: virtual display server untuk LibreOffice
+# - libpango/libharfbuzz: runtime untuk WeasyPrint (HTML -> PDF)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         fonts-liberation2 \
@@ -20,6 +20,14 @@ RUN apt-get update \
         libreoffice-core \
         libgl1-mesa-glx \
         libglib2.0-0 \
+        libpango-1.0-0 \
+        libpangoft2-1.0-0 \
+        libpangocairo-1.0-0 \
+        libharfbuzz0b \
+        libharfbuzz-subset0 \
+        libffi-dev \
+        libxml2-dev \
+        libxslt1-dev \
         xvfb \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
