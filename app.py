@@ -574,9 +574,9 @@ def _try_libreoffice_pdf(data, photos):
     Memberikan hasil yang identik dengan template DOCX asli.
 
     Mencoba beberapa strategi:
-    1. soffice --headless (paling umum di Linux)
-    2. libreoffice --headless
-    3. xvfb-run + libreoffice (untuk environment tanpa display)
+    1. soffice --headless langsung
+    2. libreoffice --headless langsung
+    3. xvfb-run + soffice (untuk environment tanpa display)
     """
     try:
         import shutil
@@ -591,37 +591,65 @@ def _try_libreoffice_pdf(data, photos):
 
             env = {**os.environ, 'HOME': os.environ.get('HOME', '/app')}
 
-            # Cari binary LibreOffice
-            soffice_bin = shutil.which('soffice') or shutil.which('libreoffice')
+            # Cari binary LibreOffice — cek beberapa path umum
+            soffice_bin = (
+                shutil.which('soffice')
+                or shutil.which('libreoffice')
+                or shutil.which('/usr/bin/soffice')
+                or shutil.which('/usr/lib/libreoffice/program/soffice')
+            )
+            if not soffice_bin:
+                # Fallback: cek langsung di path umum
+                for p in ['/usr/bin/soffice', '/usr/bin/libreoffice',
+                          '/usr/lib/libreoffice/program/soffice']:
+                    if os.path.isfile(p) and os.access(p, os.X_OK):
+                        soffice_bin = p
+                        break
             if not soffice_bin:
                 print("LibreOffice: soffice/libreoffice binary tidak ditemukan")
                 return None
 
-            # Strategi 1: soffice --headless langsung (paling reliable)
+            print(f"LibreOffice: menggunakan binary {soffice_bin}")
+
+            # Strategi: coba beberapa kombinasi flags
             strategies = [
-                [soffice_bin, "--headless", "--norestore", "--convert-to", "pdf",
-                 "--outdir", tmpdir, tmp_docx],
-                ["xvfb-run", "--server-args=-screen 0 1920x1080x24",
-                 soffice_bin, "--headless", "--norestore", "--convert-to", "pdf",
-                 "--outdir", tmpdir, tmp_docx],
+                # 1. soffice --headless langsung
+                [soffice_bin, "--headless", "--norestore", "--nofirststartwizard",
+                 "--convert-to", "pdf", "--outdir", tmpdir, tmp_docx],
+                # 2. xvfb-run + soffice (untuk environment tanpa display)
+                ["xvfb-run", "--auto-servernum", "--server-args=-screen 0 1920x1080x24",
+                 soffice_bin, "--headless", "--norestore", "--nofirststartwizard",
+                 "--convert-to", "pdf", "--outdir", tmpdir, tmp_docx],
             ]
 
-            for cmd in strategies:
+            for i, cmd in enumerate(strategies):
                 try:
+                    print(f"LibreOffice strategi {i+1}: {' '.join(cmd[:3])}...")
                     result = subprocess.run(
-                        cmd, capture_output=True, text=True, timeout=120, env=env
+                        cmd, capture_output=True, text=True, timeout=180, env=env
                     )
                     if result.returncode == 0 and os.path.exists(tmp_pdf):
                         with open(tmp_pdf, 'rb') as f:
                             pdf_bytes = f.read()
-                        if len(pdf_bytes) > 0:
+                        if len(pdf_bytes) > 100:  # Minimal 100 bytes = valid PDF
+                            print(f"LibreOffice strategi {i+1}: BERHASIL ({len(pdf_bytes)} bytes)")
                             return io.BytesIO(pdf_bytes)
+                        else:
+                            print(f"LibreOffice strategi {i+1}: file terlalu kecil ({len(pdf_bytes)} bytes)")
                     else:
-                        print(f"LibreOffice cmd={' '.join(cmd[:2])} rc={result.returncode} stderr={result.stderr[:200]}")
-                except subprocess.TimeoutExpired:                        print(f"LibreOffice cmd={' '.join(cmd[:2])} timeout")
-                except FileNotFoundError:
-                    print(f"LibreOffice cmd={' '.join(cmd[:2])} not found")
+                        print(f"LibreOffice strategi {i+1}: rc={result.returncode}")
+                        if result.stderr:
+                            print(f"  stderr: {result.stderr[:300]}")
+                        if result.stdout:
+                            print(f"  stdout: {result.stdout[:200]}")
+                except subprocess.TimeoutExpired:
+                    print(f"LibreOffice strategi {i+1}: timeout (180s)")
+                except FileNotFoundError as e:
+                    print(f"LibreOffice strategi {i+1}: binary tidak ditemukan ({e})")
+                except Exception as e:
+                    print(f"LibreOffice strategi {i+1}: error ({e})")
 
+            print("LibreOffice: semua strategi gagal")
             return None
     except Exception as e:
         print(f"LibreOffice error: {e}")
@@ -1136,197 +1164,200 @@ def _render_table(pdf, headers, rows, col_widths):
 
 
 def build_report_pdf(data, photos):
-    """Hybrid PDF generation with 4-tier fallback:
-    1. LibreOffice (DOCX → PDF, hasil paling identik template)
-    2. win32com (Windows → hasil sempurna, identik template DOCX)
+    """Hybrid PDF generation with fallback chain:
+    1. LibreOffice (DOCX → PDF, IDENTIK dengan template — PRIORITAS UTAMA)
+    2. win32com (Windows only, DOCX → PDF via Word)
     3. PyMuPDF template-based (visual approximation dari PDF template)
     4. fpdf2 (cross-platform, layout generik)
+    5. WeasyPrint (HTML → PDF, last resort — tidak identik template)
     """
-    # Langkah 1: WeasyPrint (HTML → PDF, tidak butuh LibreOffice)
-    #    Menghasilkan PDF dari HTML template yang matching dengan DOCX layout.
-    weasy_result = _try_weasyprint_pdf(data, photos)
-    if weasy_result is not None:
-        st.session_state["_pdf_method"] = "WeasyPrint ✅"
-        return weasy_result
-
-    # Langkah 2: Coba LibreOffice (DOCX → PDF, hasil identik template)
+    # Langkah 1: LibreOffice (DOCX → PDF, hasil IDENTIK template)
+    #    Ini adalah metode utama karena mengkonversi DOCX template langsung ke PDF.
     libre_result = _try_libreoffice_pdf(data, photos)
     if libre_result is not None:
         st.session_state["_pdf_method"] = "LibreOffice ✅"
         return libre_result
 
-    # Langkah 3: Coba win32com (Windows - hasil sempurna)
+    # Langkah 2: Coba win32com (Windows - hasil identik template via Word)
     win32_result = _try_win32com_pdf(data, photos)
     if win32_result is not None:
         st.session_state["_pdf_method"] = "win32com ✅"
         return win32_result
 
-    # Langkah 4: Coba PyMuPDF dari template PDF (visual approximation)
+    # Langkah 3: Coba PyMuPDF dari template PDF (visual approximation)
     pymupdf_result = _try_pymupdf_template_pdf(data, photos)
     if pymupdf_result is not None:
         st.session_state["_pdf_method"] = "PyMuPDF ⚠️ (fallback)"
         return pymupdf_result
 
-    # Langkah 5: Fallback ke fpdf2 (cross-platform)
+    # Langkah 4: Fallback ke fpdf2 (cross-platform)
     st.session_state["_pdf_method"] = "fpdf2 ⚠️ (fallback)"
-    class _ReportPDF(FPDF):
-        def footer(self):
-            self.set_y(-15)
-            self.set_font('Helvetica', 'I', 7.5)
-            self.set_text_color(130, 130, 130)
-            self.cell(0, 8, f'Halaman {self.page_no()}', align='C')
-    pdf = _ReportPDF()
-    pdf.set_auto_page_break(auto=True, margin=20)
-    pdf.add_page()
+    try:
+        from fpdf import FPDF as _FPDF
 
-    # Header
-    pdf.set_font('Helvetica', 'B', 12)
-    pdf.set_text_color(20, 25, 66)
-    pdf.cell(0, 8, 'DAILY REPORT - NALE SYSTEM INTEGRATOR', new_x="LMARGIN", new_y="NEXT", align='C')
-    pdf.set_font('Helvetica', '', 9)
-    pdf.set_text_color(80, 80, 80)
-    pdf.cell(0, 5, 'Managed Service Dinas Kominfo Kab. Mojokerto', new_x="LMARGIN", new_y="NEXT", align='C')
-    # Garis pemisah
-    pdf.set_draw_color(245, 166, 35)
-    pdf.set_line_width(0.5)
-    y = pdf.get_y()
-    pdf.line(15, y+1, 195, y+1)
-    pdf.set_line_width(0.2)
-    pdf.set_draw_color(180, 180, 180)
-    pdf.ln(5)
+        class _ReportPDF(_FPDF):
+            def footer(self):
+                self.set_y(-15)
+                self.set_font('Helvetica', 'I', 7.5)
+                self.set_text_color(130, 130, 130)
+                self.cell(0, 8, f'Halaman {self.page_no()}', align='C')
+        pdf = _ReportPDF()
+        pdf.set_auto_page_break(auto=True, margin=20)
+        pdf.add_page()
 
-    def section_title(title):
-        pdf.ln(2)
-        pdf.set_font('Helvetica', 'B', 9)
-        pdf.set_fill_color(245, 166, 35)
+        # Header
+        pdf.set_font('Helvetica', 'B', 12)
         pdf.set_text_color(20, 25, 66)
-        pdf.cell(0, 6.5, f'  {title}', new_x="LMARGIN", new_y="NEXT", align='L', fill=True)
-        pdf.ln(2)
+        pdf.cell(0, 8, 'DAILY REPORT - NALE SYSTEM INTEGRATOR', new_x="LMARGIN", new_y="NEXT", align='C')
+        pdf.set_font('Helvetica', '', 9)
+        pdf.set_text_color(80, 80, 80)
+        pdf.cell(0, 5, 'Managed Service Dinas Kominfo Kab. Mojokerto', new_x="LMARGIN", new_y="NEXT", align='C')
+        # Garis pemisah
+        pdf.set_draw_color(245, 166, 35)
+        pdf.set_line_width(0.5)
+        y = pdf.get_y()
+        pdf.line(15, y+1, 195, y+1)
+        pdf.set_line_width(0.2)
+        pdf.set_draw_color(180, 180, 180)
+        pdf.ln(5)
 
-    def info_row(label, value):
-        pdf.set_font('Helvetica', 'B', 8.5)
-        pdf.set_text_color(20, 25, 66)
-        pdf.cell(32, 5.5, f'{label}', new_x="END")
+        def section_title(title):
+            pdf.ln(2)
+            pdf.set_font('Helvetica', 'B', 9)
+            pdf.set_fill_color(245, 166, 35)
+            pdf.set_text_color(20, 25, 66)
+            pdf.cell(0, 6.5, f'  {title}', new_x="LMARGIN", new_y="NEXT", align='L', fill=True)
+            pdf.ln(2)
+
+        def info_row(label, value):
+            pdf.set_font('Helvetica', 'B', 8.5)
+            pdf.set_text_color(20, 25, 66)
+            pdf.cell(32, 5.5, f'{label}', new_x="END")
+            pdf.set_font('Helvetica', '', 8.5)
+            pdf.set_text_color(40, 40, 40)
+            pdf.cell(0, 5.5, f': {value}', new_x="LMARGIN", new_y="NEXT")
+
+        # 1. Informasi Umum
+        section_title('1. INFORMASI UMUM')
+        info_row('PIC Project', data['pic_project'] or '-')
+        info_row('Tanggal', format_tanggal(data['tanggal']))
+        team_list = [t.strip() for t in re.split(r"[,;\n]", data['team_support']) if t.strip()]
+        team_str = ', '.join(team_list) if team_list else '-'
+        info_row('Team Support', team_str)
+        info_row('Lokasi / Site', data['lokasi'] or '-')
+        pdf.ln(1)
+
+        # 2. Kegiatan Harian
+        section_title('2. KEGIATAN HARIAN')
+        if data['activities']:
+            _render_table(pdf,
+                ['No', 'Waktu', 'Uraian Kegiatan', 'Keterangan', 'Status'],
+                [[i+1, a['waktu'], a['uraian'], a['keterangan'], a['status']] for i, a in enumerate(data['activities'])],
+                [10, 22, 78, 44, 20])
+        else:
+            pdf.set_font('Helvetica', '', 8.5)
+            pdf.cell(0, 6, 'Tidak ada kegiatan.', new_x="LMARGIN", new_y="NEXT")
+
+        # 3. Kendala
+        section_title('3. KENDALA / INSIDEN')
+        if data['incidents']:
+            _render_table(pdf,
+                ['No', 'Masalah', 'Tindakan', 'Hasil'],
+                [[i+1, inc['masalah'], inc['tindakan'], inc['hasil']] for i, inc in enumerate(data['incidents'])],
+                [10, 65, 60, 55])
+        else:
+            pdf.set_font('Helvetica', '', 8.5)
+            pdf.cell(0, 6, 'Tidak ada kendala.', new_x="LMARGIN", new_y="NEXT")
+
+        # 4. Follow Up
+        section_title('4. PEKERJAAN BELUM SELESAI / FOLLOW UP')
+        if data['followups']:
+            _render_table(pdf,
+                ['No', 'Deskripsi', 'Alasan/Kendala', 'Target'],
+                [[i+1, fu['deskripsi'], fu['alasan'], fu['target']] for i, fu in enumerate(data['followups'])],
+                [10, 65, 60, 55])
+        else:
+            pdf.set_font('Helvetica', '', 8.5)
+            pdf.cell(0, 6, 'Tidak ada follow up.', new_x="LMARGIN", new_y="NEXT")
+
+        # 5. Catatan
+        section_title('5. CATATAN TAMBAHAN')
         pdf.set_font('Helvetica', '', 8.5)
         pdf.set_text_color(40, 40, 40)
-        pdf.cell(0, 5.5, f': {value}', new_x="LMARGIN", new_y="NEXT")
+        pdf.multi_cell(0, 5, data['catatan'] if data['catatan'] else '-')
 
-    # ── 1. Informasi Umum ──
-    section_title('1. INFORMASI UMUM')
-    info_row('PIC Project', data['pic_project'] or '-')
-    info_row('Tanggal', format_tanggal(data['tanggal']))
-    team_list = [t.strip() for t in re.split(r"[,;\n]", data['team_support']) if t.strip()]
-    team_str = ', '.join(team_list) if team_list else '-'
-    info_row('Team Support', team_str)
-    info_row('Lokasi / Site', data['lokasi'] or '-')
-    pdf.ln(1)
+        # 6. Material
+        section_title('6. MATERIAL YANG DIGUNAKAN')
+        if data['materials']:
+            _render_table(pdf,
+                ['No', 'Nama Material', 'Qty', 'Kondisi', 'Keterangan'],
+                [[i+1, m['nama'], m['qty'], m['kondisi'], m['keterangan']] for i, m in enumerate(data['materials'])],
+                [10, 60, 15, 20, 45])
+        else:
+            pdf.set_font('Helvetica', '', 8.5)
+            pdf.cell(0, 6, 'Tidak ada material.', new_x="LMARGIN", new_y="NEXT")
 
-    # ── 2. Kegiatan Harian ──
-    section_title('2. KEGIATAN HARIAN')
-    if data['activities']:
-        _render_table(pdf,
-            ['No', 'Waktu', 'Uraian Kegiatan', 'Keterangan', 'Status'],
-            [[i+1, a['waktu'], a['uraian'], a['keterangan'], a['status']] for i, a in enumerate(data['activities'])],
-            [10, 22, 78, 44, 20])
-    else:
-        pdf.set_font('Helvetica', '', 8.5)
-        pdf.cell(0, 6, 'Tidak ada kegiatan.', new_x="LMARGIN", new_y="NEXT")
-
-    # ── 3. Kendala / Insiden ──
-    section_title('3. KENDALA / INSIDEN')
-    if data['incidents']:
-        _render_table(pdf,
-            ['No', 'Masalah', 'Tindakan', 'Hasil'],
-            [[i+1, inc['masalah'], inc['tindakan'], inc['hasil']] for i, inc in enumerate(data['incidents'])],
-            [10, 65, 60, 55])
-    else:
-        pdf.set_font('Helvetica', '', 8.5)
-        pdf.cell(0, 6, 'Tidak ada kendala.', new_x="LMARGIN", new_y="NEXT")
-
-    # ── 4. Follow Up ──
-    section_title('4. PEKERJAAN BELUM SELESAI / FOLLOW UP')
-    if data['followups']:
-        _render_table(pdf,
-            ['No', 'Deskripsi', 'Alasan/Kendala', 'Target'],
-            [[i+1, fu['deskripsi'], fu['alasan'], fu['target']] for i, fu in enumerate(data['followups'])],
-            [10, 65, 60, 55])
-    else:
-        pdf.set_font('Helvetica', '', 8.5)
-        pdf.cell(0, 6, 'Tidak ada follow up.', new_x="LMARGIN", new_y="NEXT")
-
-    # ── 5. Catatan Tambahan ──
-    section_title('5. CATATAN TAMBAHAN')
-    pdf.set_font('Helvetica', '', 8.5)
-    pdf.set_text_color(40, 40, 40)
-    pdf.multi_cell(0, 5, data['catatan'] if data['catatan'] else '-')
-
-    # ── 6. Material ──
-    section_title('6. MATERIAL YANG DIGUNAKAN')
-    if data['materials']:
-        _render_table(pdf,
-            ['No', 'Nama Material', 'Qty', 'Kondisi', 'Keterangan'],
-            [[i+1, m['nama'], m['qty'], m['kondisi'], m['keterangan']] for i, m in enumerate(data['materials'])],
-            [10, 60, 15, 20, 45])
-    else:
-        pdf.set_font('Helvetica', '', 8.5)
-        pdf.cell(0, 6, 'Tidak ada material.', new_x="LMARGIN", new_y="NEXT")
-
-    # ── 7. Lampiran Foto ──
-    if photos:
-        pdf.add_page()
-        section_title('7. LAMPIRAN FOTO KEGIATAN')
-
-        img_w = 80
-        img_h = 58
-        x_left = 15
-        x_right = x_left + img_w + 8
-        y_start = pdf.get_y()
-
-        photo_row = 0
-        for idx, p in enumerate(photos):
-            col = idx % 2
-            x = x_left if col == 0 else x_right
-            y = y_start + photo_row * (img_h + 16)
-
-            if y + img_h > 260:
-                pdf.add_page()
-                section_title('7. LAMPIRAN FOTO KEGIATAN (lanjutan)')
-                y_start = pdf.get_y()
-                photo_row = 0
-                y = y_start
+        # 7. Foto
+        if photos:
+            pdf.add_page()
+            section_title('7. LAMPIRAN FOTO KEGIATAN')
+            img_w = 80
+            img_h = 58
+            x_left = 15
+            x_right = x_left + img_w + 8
+            y_start = pdf.get_y()
+            photo_row = 0
+            for idx, p in enumerate(photos):
+                col = idx % 2
                 x = x_left if col == 0 else x_right
+                y = y_start + photo_row * (img_h + 16)
+                if y + img_h > 260:
+                    pdf.add_page()
+                    section_title('7. LAMPIRAN FOTO KEGIATAN (lanjutan)')
+                    y_start = pdf.get_y()
+                    photo_row = 0
+                    y = y_start
+                    x = x_left if col == 0 else x_right
+                try:
+                    tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.jpg')
+                    tmp.write(p['bytes'])
+                    tmp_path = tmp.name
+                    tmp.close()
+                    pdf.set_draw_color(180, 180, 180)
+                    pdf.rect(x-0.3, y-0.3, img_w+0.6, img_h+0.6)
+                    pdf.image(tmp_path, x=x, y=y, w=img_w, h=img_h)
+                    pdf.set_xy(x, y + img_h + 1)
+                    pdf.set_font('Helvetica', 'I', 7)
+                    pdf.set_text_color(100, 100, 100)
+                    caption = p['caption'][:50] if p['caption'] else 'Foto Kegiatan'
+                    pdf.cell(img_w, 5, f'Foto {idx+1}: {caption}', align='C')
+                    os.unlink(tmp_path)
+                except Exception:
+                    pdf.set_draw_color(200, 50, 50)
+                    pdf.rect(x, y, img_w, img_h)
+                    pdf.set_xy(x, y + 2)
+                    pdf.set_font('Helvetica', '', 8)
+                    pdf.set_text_color(200, 50, 50)
+                    pdf.cell(img_w, img_h-4, f'[Foto {idx+1} error]', align='C')
+                if col == 1:
+                    photo_row += 1
 
-            try:
-                tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.jpg')
-                tmp.write(p['bytes'])
-                tmp_path = tmp.name
-                tmp.close()
-                # Border foto
-                pdf.set_draw_color(180, 180, 180)
-                pdf.rect(x-0.3, y-0.3, img_w+0.6, img_h+0.6)
-                pdf.image(tmp_path, x=x, y=y, w=img_w, h=img_h)
-                pdf.set_xy(x, y + img_h + 1)
-                pdf.set_font('Helvetica', 'I', 7)
-                pdf.set_text_color(100, 100, 100)
-                caption = p['caption'][:50] if p['caption'] else 'Foto Kegiatan'
-                pdf.cell(img_w, 5, f'Foto {idx+1}: {caption}', align='C')
-                os.unlink(tmp_path)
-            except Exception:
-                pdf.set_draw_color(200, 50, 50)
-                pdf.rect(x, y, img_w, img_h)
-                pdf.set_xy(x, y + 2)
-                pdf.set_font('Helvetica', '', 8)
-                pdf.set_text_color(200, 50, 50)
-                pdf.cell(img_w, img_h-4, f'[Foto {idx+1} error]', align='C')
+        fpdf_output = io.BytesIO()
+        pdf.output(fpdf_output)
+        fpdf_output.seek(0)
+        if fpdf_output.getbuffer().nbytes > 0:
+            return fpdf_output
+    except Exception as e:
+        print(f"fpdf2 error: {e}")
 
-            # Increment row after second column
-            if col == 1:
-                photo_row += 1
+    # Langkah 5: Last resort - WeasyPrint (HTML → PDF, tidak identik template)
+    weasy_result = _try_weasyprint_pdf(data, photos)
+    if weasy_result is not None:
+        st.session_state["_pdf_method"] = "WeasyPrint ⚠️ (fallback)"
+        return weasy_result
 
-    output = io.BytesIO()
-    pdf.output(output)
-    output.seek(0)
-    return output
+    # Semua metode gagal
+    raise RuntimeError("Semua metode PDF generation gagal. Periksa logs untuk detail.")
 
 # ═══════════════════════════════════════════════════════════════
 # UI
