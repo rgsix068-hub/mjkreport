@@ -810,19 +810,23 @@ def build_report_pdf(data, photos):
     #    menjaga format template (tabel, font, layout) secara sempurna.
     libre_result = _try_libreoffice_pdf(data, photos)
     if libre_result is not None:
+        st.session_state["_pdf_method"] = "LibreOffice ✅"
         return libre_result
 
     # Langkah 2: Coba win32com (Windows - hasil sempurna)
     win32_result = _try_win32com_pdf(data, photos)
     if win32_result is not None:
+        st.session_state["_pdf_method"] = "win32com ✅"
         return win32_result
 
     # Langkah 3: Coba PyMuPDF dari template PDF (visual approximation)
     pymupdf_result = _try_pymupdf_template_pdf(data, photos)
     if pymupdf_result is not None:
+        st.session_state["_pdf_method"] = "PyMuPDF ⚠️ (fallback)"
         return pymupdf_result
 
     # Langkah 4: Fallback ke fpdf2 (cross-platform)
+    st.session_state["_pdf_method"] = "fpdf2 ⚠️ (fallback)"
     class _ReportPDF(FPDF):
         def footer(self):
             self.set_y(-15)
@@ -1241,6 +1245,8 @@ with col_gen:
                             st.write("Membuat laporan PDF...")
                             st.write("Memproses data tabel & foto...")
                             output = build_report_pdf(data_report, st.session_state.photos)
+                            method = st.session_state.get("_pdf_method", "unknown")
+                            st.write(f"Metode PDF: {method}")
                             status.update(label="✅ PDF selesai!", state="complete")
                         ext = ".pdf"
                         mime = "application/pdf"
