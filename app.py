@@ -571,38 +571,57 @@ def _try_win32com_pdf(data, photos):
 
 def _try_libreoffice_pdf(data, photos):
     """Convert DOCX to PDF using LibreOffice headless (cross-platform).
-    Memberikan hasil yang hampir identik dengan template DOCX asli."""
+    Memberikan hasil yang identik dengan template DOCX asli.
+
+    Mencoba beberapa strategi:
+    1. soffice --headless (paling umum di Linux)
+    2. libreoffice --headless
+    3. xvfb-run + libreoffice (untuk environment tanpa display)
+    """
     try:
-        import os
-        import tempfile
+        import shutil
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_docx = os.path.join(tmpdir, "report.docx")
             tmp_pdf = os.path.join(tmpdir, "report.pdf")
 
-            # Generate DOCX via build_report (sama seperti win32com)
             docx_bytes = build_report(data, photos).getvalue()
             with open(tmp_docx, 'wb') as f:
                 f.write(docx_bytes)
 
-            # Gunakan xvfb-run untuk virtual display agar tabel & layout render sempurna
-            # Set HOME untuk writable config directory LibreOffice
-            if 'HOME' not in os.environ:
-                os.environ['HOME'] = '/app'
-            result = subprocess.run(
-                ["xvfb-run", "--server-args=-screen 0 1920x1080x24",
-                 "libreoffice", "--headless", "--norestore", "--convert-to", "pdf",
-                 "--outdir", tmpdir, str(tmp_docx)],
-                capture_output=True, text=True, timeout=120
-            )
-            if result.returncode != 0:
-                print(f"LibreOffice stderr: {result.stderr}")
+            env = {**os.environ, 'HOME': os.environ.get('HOME', '/app')}
+
+            # Cari binary LibreOffice
+            soffice_bin = shutil.which('soffice') or shutil.which('libreoffice')
+            if not soffice_bin:
+                print("LibreOffice: soffice/libreoffice binary tidak ditemukan")
                 return None
 
-            if os.path.exists(tmp_pdf):
-                with open(tmp_pdf, 'rb') as f:
-                    pdf_bytes = f.read()
-                return io.BytesIO(pdf_bytes)
+            # Strategi 1: soffice --headless langsung (paling reliable)
+            strategies = [
+                [soffice_bin, "--headless", "--norestore", "--convert-to", "pdf",
+                 "--outdir", tmpdir, tmp_docx],
+                ["xvfb-run", "--server-args=-screen 0 1920x1080x24",
+                 soffice_bin, "--headless", "--norestore", "--convert-to", "pdf",
+                 "--outdir", tmpdir, tmp_docx],
+            ]
+
+            for cmd in strategies:
+                try:
+                    result = subprocess.run(
+                        cmd, capture_output=True, text=True, timeout=120, env=env
+                    )
+                    if result.returncode == 0 and os.path.exists(tmp_pdf):
+                        with open(tmp_pdf, 'rb') as f:
+                            pdf_bytes = f.read()
+                        if len(pdf_bytes) > 0:
+                            return io.BytesIO(pdf_bytes)
+                    else:
+                        print(f"LibreOffice cmd={' '.join(cmd[:2])} rc={result.returncode} stderr={result.stderr[:200]}")
+                except subprocess.TimeoutExpired:                        print(f"LibreOffice cmd={' '.join(cmd[:2])} timeout")
+                except FileNotFoundError:
+                    print(f"LibreOffice cmd={' '.join(cmd[:2])} not found")
+
             return None
     except Exception as e:
         print(f"LibreOffice error: {e}")
